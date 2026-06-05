@@ -7,13 +7,24 @@ import (
 	"strings"
 
 	"github.com/SigNoz/signoz/pkg/errors"
-	"github.com/SigNoz/signoz/pkg/types/telemetrytypes"
 )
 
 // UnmarshalJSONWithSuggestions unmarshals JSON data into the target struct
 // and provides field name suggestions for unknown fields.
 func UnmarshalJSONWithSuggestions(data []byte, target any) error {
 	return UnmarshalJSONWithContext(data, target, "")
+}
+
+// enumReferencesSuggestion renders an Enum() value list as a backtick-delimited
+// "valid references" suggestion string.
+func enumReferencesSuggestion(values []any) string {
+	refs := make([]string, 0, len(values))
+	for _, v := range values {
+		if sv, ok := v.(interface{ StringValue() string }); ok {
+			refs = append(refs, sv.StringValue())
+		}
+	}
+	return errors.ValidReferences(refs...)
 }
 
 // UnmarshalJSONWithContext unmarshals JSON with context information for better error messages.
@@ -42,25 +53,11 @@ func UnmarshalJSONWithContext(data []byte, target any, context string) error {
 				errorMsg = "unknown field %q in " + context
 			}
 
-			// Find closest match with max distance of 3 (reasonable for typos)
-			if suggestion, found := telemetrytypes.SuggestCorrection(unknownField, validFields); found {
-				return errors.NewInvalidInputf(
-					errors.CodeInvalidInput,
-					errorMsg,
-					unknownField,
-				).WithAdditional(
-					suggestion,
-				)
-			}
-
-			// No good suggestion found
 			return errors.NewInvalidInputf(
 				errors.CodeInvalidInput,
 				errorMsg,
 				unknownField,
-			).WithAdditional(
-				"Valid fields are: " + strings.Join(validFields, ", "),
-			)
+			).WithSuggestions(errors.Suggestions(unknownField, validFields)...)
 		}
 	}
 
@@ -110,15 +107,18 @@ func getJSONFieldNames(v any) []string {
 }
 
 // wrapUnmarshalError wraps UnmarshalJSONWithContext errors with appropriate context
-// It preserves errors that already have additional context or unknown field errors.
+// It preserves errors that already carry structured context or unknown field errors.
 func wrapUnmarshalError(err error, errorFormat string, args ...interface{}) error {
 	if err == nil {
 		return nil
 	}
 
-	// If it's already one of our wrapped errors with additional context, return as-is
+	// If it already carries structured context (additional hints or
+	// suggestions), return it as-is rather than flattening it into a fresh
+	// message and dropping those fields.
 	_, _, _, _, _, additionals := errors.Unwrapb(err)
-	if len(additionals) > 0 {
+	j := errors.AsJSON(err)
+	if len(additionals) > 0 || len(j.Suggestions) > 0 {
 		return err
 	}
 
@@ -145,6 +145,7 @@ func wrapValidationError(err error, contextIdentifier string, errorFormat string
 
 	// Extract the underlying error details
 	_, _, innerMsg, _, _, additionals := errors.Unwrapb(err)
+	inner := errors.AsJSON(err)
 
 	// Create a new error with the provided format
 	newErr := errors.NewInvalidInputf(
@@ -154,9 +155,12 @@ func wrapValidationError(err error, contextIdentifier string, errorFormat string
 		innerMsg,
 	)
 
-	// Add any additional context from the inner error
+	// Carry over the structured context from the inner error.
 	if len(additionals) > 0 {
 		newErr = newErr.WithAdditional(additionals...)
+	}
+	if len(inner.Suggestions) > 0 {
+		newErr = newErr.WithSuggestions(inner.Suggestions...)
 	}
 
 	return newErr
