@@ -1260,6 +1260,7 @@ components:
       - sqs
       - storageaccountsblob
       - cdnprofile
+      - virtualmachine
       type: string
     CloudintegrationtypesServiceMetadata:
       properties:
