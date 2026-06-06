@@ -33,7 +33,10 @@ import (
 
 	errorsV2 "github.com/SigNoz/signoz/pkg/errors"
 
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/util/stats"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -276,6 +279,154 @@ func (r *ClickHouseReader) GetQueryRangeResult(ctx context.Context, query *model
 		return nil, nil, &model.ApiError{Typ: model.ErrorInternal, Err: err}
 	}
 	return res, &qs, nil
+}
+
+const seriesResultHardLimit = 100_000
+
+func (r *ClickHouseReader) GetSeries(ctx context.Context, params *model.SeriesQueryParams) ([]map[string]string, *model.ApiError) {
+	limit := params.Limit
+	if limit <= 0 || limit > seriesResultHardLimit {
+		limit = seriesResultHardLimit
+	}
+
+	mintMs := params.Start.UnixMilli()
+	maxtMs := params.End.UnixMilli()
+
+	querier, err := r.prometheus.Storage().Querier(mintMs, maxtMs)
+	if err != nil {
+		return nil, &model.ApiError{Typ: model.ErrorInternal, Err: err}
+	}
+	defer querier.Close()
+
+	// Use string key (lbls.String()) to avoid false dedup from 64-bit hash collisions.
+	seen := map[string]struct{}{}
+	result := []map[string]string{}
+
+	for _, matchStr := range params.Matches {
+		matchers, err := parser.ParseMetricSelector(matchStr)
+		if err != nil {
+			return nil, &model.ApiError{Typ: model.ErrorBadData, Err: err}
+		}
+
+		hints := &storage.SelectHints{Start: mintMs, End: maxtMs, Func: "series"}
+		ss := querier.Select(ctx, false, hints, matchers...)
+		for ss.Next() {
+			lbls := ss.At().Labels()
+			key := lbls.String()
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			m := make(map[string]string, lbls.Len())
+			lbls.Range(func(l labels.Label) {
+				if l.Name != prometheus.FingerprintAsPromLabelName {
+					m[l.Name] = l.Value
+				}
+			})
+			result = append(result, m)
+			if len(result) >= limit {
+				return nil, &model.ApiError{
+					Typ: model.ErrorExec,
+					Err: fmt.Errorf("series count exceeds limit of %d; use match[] selectors or a narrower time range to reduce results", limit),
+				}
+			}
+		}
+		if ssErr := ss.Err(); ssErr != nil {
+			return nil, &model.ApiError{Typ: model.ErrorExec, Err: ssErr}
+		}
+	}
+
+	return result, nil
+}
+
+func (r *ClickHouseReader) GetLabels(ctx context.Context, params *model.LabelQueryParams) ([]string, *model.ApiError) {
+	mintMs := params.Start.UnixMilli()
+	maxtMs := params.End.UnixMilli()
+
+	querier, err := r.prometheus.Storage().Querier(mintMs, maxtMs)
+	if err != nil {
+		return nil, &model.ApiError{Typ: model.ErrorInternal, Err: err}
+	}
+	defer querier.Close()
+
+	if len(params.Matches) == 0 {
+		names, _, err := querier.LabelNames(ctx, nil)
+		if err != nil {
+			return nil, &model.ApiError{Typ: model.ErrorExec, Err: err}
+		}
+		return filterInternalLabels(names), nil
+	}
+
+	seen := map[string]struct{}{}
+	result := []string{}
+	for _, matchStr := range params.Matches {
+		matchers, parseErr := parser.ParseMetricSelector(matchStr)
+		if parseErr != nil {
+			return nil, &model.ApiError{Typ: model.ErrorBadData, Err: parseErr}
+		}
+		names, _, err := querier.LabelNames(ctx, nil, matchers...)
+		if err != nil {
+			return nil, &model.ApiError{Typ: model.ErrorExec, Err: err}
+		}
+		for _, name := range filterInternalLabels(names) {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				result = append(result, name)
+			}
+		}
+	}
+	sort.Strings(result)
+	return result, nil
+}
+
+func (r *ClickHouseReader) GetLabelValues(ctx context.Context, labelName string, params *model.LabelQueryParams) ([]string, *model.ApiError) {
+	mintMs := params.Start.UnixMilli()
+	maxtMs := params.End.UnixMilli()
+
+	querier, err := r.prometheus.Storage().Querier(mintMs, maxtMs)
+	if err != nil {
+		return nil, &model.ApiError{Typ: model.ErrorInternal, Err: err}
+	}
+	defer querier.Close()
+
+	if len(params.Matches) == 0 {
+		values, _, err := querier.LabelValues(ctx, labelName, nil)
+		if err != nil {
+			return nil, &model.ApiError{Typ: model.ErrorExec, Err: err}
+		}
+		return values, nil
+	}
+
+	seen := map[string]struct{}{}
+	result := []string{}
+	for _, matchStr := range params.Matches {
+		matchers, parseErr := parser.ParseMetricSelector(matchStr)
+		if parseErr != nil {
+			return nil, &model.ApiError{Typ: model.ErrorBadData, Err: parseErr}
+		}
+		values, _, err := querier.LabelValues(ctx, labelName, nil, matchers...)
+		if err != nil {
+			return nil, &model.ApiError{Typ: model.ErrorExec, Err: err}
+		}
+		for _, v := range values {
+			if _, ok := seen[v]; !ok {
+				seen[v] = struct{}{}
+				result = append(result, v)
+			}
+		}
+	}
+	sort.Strings(result)
+	return result, nil
+}
+
+func filterInternalLabels(names []string) []string {
+	out := names[:0]
+	for _, n := range names {
+		if n != prometheus.FingerprintAsPromLabelName {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func (r *ClickHouseReader) GetServicesList(ctx context.Context) (*[]string, error) {
