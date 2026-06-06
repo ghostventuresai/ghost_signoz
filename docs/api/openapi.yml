@@ -1260,6 +1260,7 @@ components:
       - sqs
       - storageaccountsblob
       - cdnprofile
+      - containerapp
       type: string
     CloudintegrationtypesServiceMetadata:
       properties:
